@@ -80,7 +80,8 @@ def get_data_loader(dataset, batch_size, sampler, num_workers, is_distributed, i
         return PyGDataLoader(dataset, sampler=sampler, batch_size=batch_size, num_workers=num_workers)
     else:
         return DataLoader(dataset, sampler=sampler, batch_size=batch_size, num_workers=num_workers, drop_last=drop_last,
-                          persistent_workers=(num_workers > 0), pin_memory=is_gpu, multiprocessing_context='fork')
+                          persistent_workers=(num_workers > 0), pin_memory=is_gpu,
+                          multiprocessing_context='fork' if num_workers > 0 else None)
 
 
 def get_transformations(transformations, transform_names):
