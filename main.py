@@ -57,7 +57,7 @@ def main(config):
     # initialize seed
     if config.seed is None:
         config.seed = torch.seed()
-    torch.manual_seed(config.seed)
+        log.info(f"Generated random seed: {config.seed}")
     
     if is_distributed:
         log.info("Using multiprocessing...")
@@ -93,6 +93,7 @@ def main_worker_function(rank, config, hydra_config=None):
             # Set up pytorch distributed processing
             torch.distributed.init_process_group('nccl', init_method='env://', world_size=ngpus, rank=rank, device_id=device)
 
+    torch.manual_seed(config.seed)
     log.info(f"Running main worker function rank {rank} on device: {device}")
 
     # Instantiate model and engine
