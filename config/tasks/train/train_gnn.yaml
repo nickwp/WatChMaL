@@ -9,11 +9,15 @@ checkpointing: False
 
 data_loaders:
   train:
-    split_key: train_idxs
     batch_size: 32
     num_workers: 8
+    sampler:
+      indices:
+        split_key: train_idxs
   validation:
-    split_key: val_idxs
     batch_size: 32
     num_workers: 8
     drop_last: true
+    sampler:
+      indices:
+        split_key: val_idxs

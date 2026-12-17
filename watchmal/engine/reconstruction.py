@@ -7,6 +7,7 @@ import numpy as np
 from datetime import datetime
 from abc import ABC, abstractmethod
 import logging
+from collections import defaultdict
 
 # hydra imports
 from hydra.utils import instantiate
@@ -18,9 +19,6 @@ from torch.nn.parallel import DistributedDataParallel
 # WatChMaL imports
 from watchmal.dataset.data_utils import get_data_loader
 from watchmal.utils.logging_utils import CSVLog
-
-# AMP imports
-from torch.amp import GradScaler, autocast
 
 log = logging.getLogger(__name__)
 
@@ -56,8 +54,8 @@ class ReconstructionEngine(ABC):
         self.criterion = loss
 
         # Automatic Mixed Precision
-        self.use_amp = False
-        self.scaler = GradScaler("cuda") if self.device.type == "cuda" else None
+        self.amp_dtype = None
+        self.scaler = None
 
         # Set up the parameters to save given the model type
         if isinstance(self.model, DistributedDataParallel):
@@ -87,6 +85,8 @@ class ReconstructionEngine(ABC):
     def configure_optimizer(self, optimizer):
         """Instantiate an optimizer from a hydra config."""
         self.optimizer = optimizer(params=self.module.parameters())
+        if 'optimizer' in self.state_data:
+            self.restore_optimizer_state()
         if self.rank == 0:
             total_params = sum(p.numel() for p in self.module.parameters() if p.requires_grad)
             opt_params = sum(p.numel() for g in self.optimizer.param_groups for p in g['params'])
@@ -97,17 +97,28 @@ class ReconstructionEngine(ABC):
         """Instantiate a scheduler from a hydra config."""
         self.scheduler = scheduler(optimizer=self.optimizer)
 
-    def configure_amp(self, amp_enabled: bool = False):
-        """Configure automatic mixed precision (AMP)."""
-        self.use_amp = bool(amp_enabled) and (self.device.type == "cuda")
-        if self.rank == 0:
-            log.info(f"AMP enabled: {self.use_amp}")
+    def configure_amp(self, amp_dtype="bf16"):
+        """Configure automatic mixed precision (AMP) for given dtype (fp16 or bf16)"""
+        self.amp_dtype = None
+        self.scaler = None
+        if self.device.type == "cuda":
+            if amp_dtype == "bf16" or amp_dtype == True:
+                self.amp_dtype = torch.bfloat16
+                log.info(f"AMP enabled: bf16")
+            elif amp_dtype == "fp16":
+                self.amp_dtype = torch.float16
+                self.scaler = torch.amp.GradScaler("cuda")
+                log.info(f"AMP enabled: fp16")
+            else:
+                log.info(f"AMP disabled: choose fp16 or bf16 to enable")
+        else:
+            log.info(f"Using CPU, AMP not enabled")
 
     def configure_data_loaders(self, data_config, loaders_config, is_distributed, seed):
         is_gpu = self.device != torch.device("cpu")
         for name, loader_config in loaders_config.items():
             self.data_loaders[name] = get_data_loader(data_config.dataset, **loader_config, is_distributed=is_distributed,
-                                                      is_gpu=is_gpu, seed=seed)
+                                                      is_gpu=is_gpu, seed=seed, is_graph=data_config.get("is_graph", False))
             self.data_loaders[name].dataset.set_target(self.target_key)
 
     def get_synchronized_outputs(self, output_dict):
@@ -130,11 +141,13 @@ class ReconstructionEngine(ABC):
                 if self.rank == 0:
                     tensor_list = [torch.zeros_like(tensor, device=self.device) for _ in range(self.n_gpus)]
                     torch.distributed.gather(tensor, tensor_list)
-                    global_output_dict[name] = torch.cat(tensor_list).detach().cpu().numpy()
+                    global_output_dict[name] = torch.cat(tensor_list).detach().cpu()
                 else:
                     torch.distributed.gather(tensor, dst=0)
+                    continue
             else:
-                global_output_dict[name] = tensor.detach().cpu().numpy()
+                global_output_dict[name] = tensor.detach().cpu()
+            global_output_dict[name] = global_output_dict[name].float().numpy() if tensor.dtype == torch.bfloat16 else global_output_dict[name].numpy()
         return global_output_dict
 
     def get_synchronized_metrics(self, metric_dict):
@@ -164,9 +177,9 @@ class ReconstructionEngine(ABC):
     def process_data(self, data):
         """Extract the event data from the input data dict"""
         if isinstance(data['data'], (list, tuple)):
-            self.data = type(data['data'])(d.to(self.device) for d in data['data'])
-        else: 
-            self.data = data['data'].to(self.device)
+            self.data = type(data['data'])(d.to(self.device, non_blocking=True) for d in data['data'])
+        else:
+            self.data = data['data'].to(self.device, non_blocking=True)
 
     @abstractmethod
     def process_target(self, data):
@@ -196,23 +209,33 @@ class ReconstructionEngine(ABC):
 
         Returns
         =======
-        outputs : dict
+        outputs : dict[Tensor]
             Dictionary containing target and outputs
-        metrics : dict
+        metrics : dict[Tensor]
             Dictionary containing loss and other metrics
         """
         with torch.set_grad_enabled(train):
-            outputs = self.forward_pass()
-            if not with_metrics:
-                return outputs
-            metrics = self.compute_metrics()
-            return outputs, metrics
+            with torch.amp.autocast(device_type=self.device.type, enabled=self.amp_dtype is not None, dtype=self.amp_dtype):
+                outputs = self.forward_pass()
+                if not with_metrics:
+                    return outputs
+                metrics = self.compute_metrics()
+                return outputs, metrics
 
     def backward(self):
-        """Backward pass using the loss computed for a mini-batch"""
-        self.optimizer.zero_grad()  # reset accumulated gradient
-        self.loss.backward()  # compute new gradient
-        self.optimizer.step()  # step params
+        """Backward pass using the loss computed for a mini-batch, returning whether optimizer was updated"""
+        self.optimizer.zero_grad(set_to_none=True)  # free gradient tensors rather than zeroing
+        if self.amp_dtype is not None and self.scaler is not None:
+            self.scaler.scale(self.loss).backward()
+            previous_scale = self.scaler.get_scale()
+            self.scaler.step(self.optimizer)
+            self.scaler.update()
+            optimizer_was_updated = self.scaler.get_scale() >= previous_scale
+        else:
+            self.loss.backward()
+            self.optimizer.step()
+            optimizer_was_updated = True
+        return optimizer_was_updated
 
     def train(self, optimizer, scheduler=None, epochs=1, val_interval=20, num_val_batches=4, checkpointing=False,
               save_interval=None):
@@ -272,23 +295,11 @@ class ReconstructionEngine(ABC):
                 self.process_data(train_data)
                 self.process_target(train_data)
                 # Call forward: make a prediction & measure the average error
-                if self.use_amp and (self.scaler is not None):
-                    with autocast(device_type=self.device.type):
-                        outputs, metrics = self.step(True, True)
-                        metrics = {k: v.item() for k, v in metrics.items()}
-                        # Call backward with AMP
-                        self.optimizer.zero_grad()
-                        self.scaler.scale(self.loss).backward()
-                        self.scaler.step(self.optimizer)
-                        self.scaler.update()
-                else:
-                    # standard forward and backward pass
-                    outputs, metrics = self.step(True, True)
-                    metrics = {k: v.item() for k, v in metrics.items()}
-                    # Call backward: back-propagate error and update weights using loss = self.loss
-                    self.backward()
+                outputs, metrics = self.step(True, True)
+                metrics = {k: v.item() for k, v in metrics.items()}
+                optimizer_was_updated = self.backward()
                 # run scheduler
-                if self.scheduler is not None:
+                if self.scheduler is not None and optimizer_was_updated:
                     self.scheduler.step()
                 # update the epoch and iteration
                 step += 1
@@ -388,6 +399,11 @@ class ReconstructionEngine(ABC):
             start_time = datetime.now()
             step_time = start_time
             steps_per_epoch = len(self.data_loaders["test"])
+
+            all_outputs = defaultdict(list)
+            accumulated_metrics = defaultdict(int)
+            total_samples = 0
+
             for step, data in enumerate(self.data_loaders["test"]):
                 self.process_data(data)
                 if with_metrics:
@@ -397,18 +413,19 @@ class ReconstructionEngine(ABC):
                     outputs = self.step(False, False)
                     metrics = {}
 
-                outputs['indices'] = data['indices'].to(self.device)
+                outputs['indices'] = data['indices'].to(self.device, non_blocking=True)
 
                 # Add the local result to the final result
                 batch_size = len(outputs["indices"])
-                if step == 0:
-                    all_outputs = outputs
-                    accumulated_metrics = {k: m * batch_size for k, m in metrics.items()}
-                else:
-                    for k in all_outputs.keys():
-                        all_outputs[k] = torch.cat((all_outputs[k], outputs[k]))
-                    for k in accumulated_metrics.keys():
-                        accumulated_metrics[k] += metrics[k] * batch_size
+                total_samples += batch_size
+                for k in metrics:
+                    accumulated_metrics[k] += metrics[k] * batch_size
+
+                # Gather this batch to CPU on rank 0 — GPU never accumulates the full dataset
+                batch_outputs = self.get_synchronized_outputs(outputs)
+                if self.rank == 0:
+                    for k in batch_outputs:
+                        all_outputs[k].append(batch_outputs[k])
 
                 if self.rank == 0 and step % report_interval == 0:
                     previous_step_time = step_time
@@ -420,17 +437,14 @@ class ReconstructionEngine(ABC):
                     print_str += f" Step time {average_step_time}, Total time {step_time-start_time}"
                     print(print_str)
 
-        for k in accumulated_metrics.keys():
-            accumulated_metrics[k] /= len(all_outputs["indices"])
-        # Gather results from all processes
+        for k in accumulated_metrics:
+            accumulated_metrics[k] /= total_samples
         accumulated_metrics = self.get_synchronized_metrics(accumulated_metrics)
-        all_outputs = self.get_synchronized_outputs(all_outputs)
+
         if self.rank == 0:
-            # Save overall evaluation results
             log.info("Saving Data...")
             for k, v in all_outputs.items():
-                np.save(self.dump_path + k + ".npy", v)
-            # Compute overall evaluation metrics
+                np.save(self.dump_path + k + ".npy", np.concatenate(v))
             for k, v in accumulated_metrics.items():
                 log.info(f"Average evaluation {k}: {v}")
 
@@ -442,7 +456,7 @@ class ReconstructionEngine(ABC):
         """Calculate predicted reconstruction on the test set, without calculating loss or performance metrics"""
         self.inference(report_interval, with_metrics=False)
 
-    def save_state(self, suffix="", name=None):
+    def save_state(self, suffix="", name=None, extra_state_data=None):
         """
         Save model weights and other training state information to a file.
 
@@ -452,6 +466,8 @@ class ReconstructionEngine(ABC):
             The suffix for the filename. Should be "_BEST" for saving the best validation state.
         name : string
             The name for the filename. By default, use the engine class name followed by model class name.
+        extra_state_data : dict, optional
+            Additional checkpoint data.
 
         Returns
         =======
@@ -466,10 +482,13 @@ class ReconstructionEngine(ABC):
         # Save parameters
         # 0+1) iteration counter + optimizer state => in case we want to "continue training" later
         # 2) network weight
-        self.state_data['global_step'] = self.iteration
-        self.state_data['optimizer'] = self.optimizer.state_dict()
-        self.state_data['state_dict'] = model_dict
-        torch.save(self.state_data, filename)
+        state_data = extra_state_data or {}
+        state_data['global_step'] = self.iteration
+        state_data['optimizer'] = self.optimizer.state_dict()
+        state_data['state_dict'] = model_dict
+        if self.scaler is not None:
+            state_data['scaler'] = self.scaler.state_dict()
+        torch.save(state_data, filename)
         log.info(f"Saved state as: {filename}")
         return filename
 
@@ -478,6 +497,11 @@ class ReconstructionEngine(ABC):
         if name is None:
             name = f"{self.__class__.__name__}_{self.module.__class__.__name__}"
         self.restore_state(f"{self.dump_path}{name}_BEST.pth")
+
+    def restore_optimizer_state(self):
+        self.optimizer.load_state_dict(self.state_data.pop('optimizer'))
+        if self.scaler is not None:
+            self.scaler.load_state_dict(self.state_data['scaler'])
 
     def restore_state(self, weight_file):
         """Restore model and training state from a given filename."""
@@ -493,6 +517,6 @@ class ReconstructionEngine(ABC):
             self.module.load_state_dict(self.state_data['state_dict'])
             # if optim is provided, load the state of the optim
             if self.optimizer is not None:
-                self.optimizer.load_state_dict(self.state_data['optimizer'])
+                self.restore_optimizer_state()
             # load iteration count
             self.iteration = self.state_data['global_step']
